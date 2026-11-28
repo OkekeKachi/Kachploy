@@ -1,4 +1,4 @@
-export const SITE_URL = 'https://kachploy.pages.dev';
+export const SITE_URL = 'https://kachploy.vercel.app';
 export const SOCIAL_IMAGE_URL = `${SITE_URL}/hero-showcase.jpg`;
 
 export const PUBLIC_PAGE_METADATA = {

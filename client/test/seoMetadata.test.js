@@ -71,9 +71,9 @@ test('sitemap contains exactly the three approved public URLs', () => {
   const urls = Array.from(sitemap.matchAll(/<loc>(.*?)<\/loc>/g), (match) => match[1]);
 
   assert.deepEqual(urls, [
-    'https://kachploy.pages.dev/',
-    'https://kachploy.pages.dev/about',
-    'https://kachploy.pages.dev/how-it-works',
+    'https://kachploy.vercel.app/',
+    'https://kachploy.vercel.app/about',
+    'https://kachploy.vercel.app/how-it-works',
   ]);
   assert.match(sitemap, /xmlns="http:\/\/www\.sitemaps\.org\/schemas\/sitemap\/0\.9"/);
   assert.doesNotMatch(sitemap, /<lastmod>|<changefreq>|<priority>/);
@@ -84,7 +84,7 @@ test('robots.txt allows crawling and references the sitemap', () => {
 
   assert.match(robots, /User-agent: \*/);
   assert.match(robots, /Allow: \//);
-  assert.match(robots, /Sitemap: https:\/\/kachploy\.pages\.dev\/sitemap\.xml/);
+  assert.match(robots, /Sitemap: https:\/\/kachploy\.vercel\.app\/sitemap\.xml/);
   assert.doesNotMatch(robots, /Disallow:/);
 });
 
@@ -95,13 +95,24 @@ test('index.html contains default metadata and preserves the favicon', () => {
   assert.match(index, /<meta\s+name="description"/);
   assert.match(index, /<meta name="robots" content="index, follow" \/>/);
   assert.match(index, /<meta name="theme-color" content="#0a0a0a" \/>/);
-  assert.match(index, /<link rel="canonical" href="https:\/\/kachploy\.pages\.dev\/" \/>/);
+  assert.match(index, /<link rel="canonical" href="https:\/\/kachploy\.vercel\.app\/" \/>/);
   assert.match(index, /<meta\s+property="og:title"/);
   assert.match(index, /<meta\s+property="og:description"/);
   assert.match(index, /<meta property="og:type" content="website" \/>/);
-  assert.match(index, /<meta property="og:url" content="https:\/\/kachploy\.pages\.dev\/" \/>/);
+  assert.match(index, /<meta property="og:url" content="https:\/\/kachploy\.vercel\.app\/" \/>/);
   assert.match(index, /<meta name="twitter:card" content="summary_large_image" \/>/);
   assert.match(index, /<link rel="icon" type="image\/png" href="\/favicon\.png" \/>/);
+});
+
+test('public SEO files no longer reference the old hostname', () => {
+  for (const relativePath of [
+    'index.html',
+    'public/sitemap.xml',
+    'public/robots.txt',
+    'src/components/seoMetadata.js',
+  ]) {
+    assert.doesNotMatch(readClientFile(relativePath), /kachploy\.pages\.dev/);
+  }
 });
 
 test('the router mounts route metadata and a catch-all not-found route', () => {
