@@ -14,12 +14,23 @@ const paystackTransferService = require('../services/paystackTransferService');
 const {
     createPaystackTransferClient,
     PaystackHttpError,
+    PaystackResponseError,
+    PaystackTimeoutError,
+    PaystackTransportError,
 } = require('../services/paystackTransferClient');
 const { createPaystackProvider } = require('../services/paystackProvider');
 const { PaystackConfigurationError } = require('../config/paystack');
 
 const RELEASE_ID = 'rel_ms-1';
 const ATTEMPT_NUMBER = 1;
+const PROVIDER_INPUT = Object.freeze({
+    releaseId: RELEASE_ID,
+    attemptNumber: ATTEMPT_NUMBER,
+    amountMinor: 50000,
+    bankAccountNumber: '0000000001',
+    bankCode: '057',
+    accountName: 'Test Beneficiary',
+});
 
 process.env.PAYSTACK_SECRET_KEY = 'sk_test_abcdefghijklmnop';
 
@@ -77,6 +88,13 @@ function stubClient(overrides = {}) {
         },
     };
     return client;
+}
+
+async function submitWithInitiation(initiateTransfer) {
+    const client = stubClient();
+    client.initiateTransfer = initiateTransfer;
+    const provider = createPaystackProvider({ client });
+    return provider.submitRelease(PROVIDER_INPUT);
 }
 
 test('ensureTestModeKey throws PaystackConfigurationError when key absent', async () => {
@@ -337,6 +355,107 @@ test('provider preserves sanitized provider error details on recipient failure',
         type: 'invalid_params',
         operation: 'createRecipient',
     });
+});
+
+test('provider marks exact starter-business transfer rejection as failed', async () => {
+    const client = stubClient();
+    let recipientCode;
+    client.initiateTransfer = async () => {
+        throw new PaystackHttpError('Paystack transfer initiation was rejected with HTTP 400', {
+            statusCode: 400,
+            operation: 'initiateTransfer',
+            providerMessage: 'You cannot initiate third party payouts as a starter business',
+            providerErrorType: 'api_error',
+        });
+    };
+
+    const provider = createPaystackProvider({ client });
+    const result = await provider.submitRelease(PROVIDER_INPUT, {
+        onRecipientCreated: async (code) => {
+            recipientCode = code;
+        },
+    });
+
+    assert.equal(result.outcome, 'failed');
+    assert.equal(result.failureReason, 'PAYSTACK_HTTP_ERROR');
+    assert.equal(result.providerReference, undefined);
+    assert.equal(recipientCode, 'RCP_test-12345');
+    assert.deepEqual(result.providerError, {
+        statusCode: 400,
+        message: 'You cannot initiate third party payouts as a starter business',
+        type: 'api_error',
+        operation: 'initiateTransfer',
+    });
+});
+
+test('provider keeps duplicate-reference transfer rejection as unknown', async () => {
+    const result = await submitWithInitiation(async () => {
+        throw new PaystackHttpError('Paystack transfer initiation was rejected with HTTP 400', {
+            statusCode: 400,
+            operation: 'initiateTransfer',
+            providerMessage: 'Reference already exists on a transfer',
+            providerErrorType: 'invalid_params',
+        });
+    });
+
+    assert.equal(result.outcome, 'unknown');
+    assert.equal(result.failureReason, 'PAYSTACK_HTTP_ERROR');
+    assert.deepEqual(result.providerError, {
+        statusCode: 400,
+        message: 'Reference already exists on a transfer',
+        type: 'invalid_params',
+        operation: 'initiateTransfer',
+    });
+});
+
+test('provider keeps ambiguous transfer initiation failures as unknown', async () => {
+    const cases = [
+        [
+            'HTTP 500',
+            async () => {
+                throw new PaystackHttpError('Paystack transfer initiation failed with HTTP 500', {
+                    statusCode: 500,
+                    operation: 'initiateTransfer',
+                    providerMessage: 'Paystack is unavailable',
+                    providerErrorType: 'api_error',
+                });
+            },
+        ],
+        [
+            'timeout',
+            async () => {
+                throw new PaystackTimeoutError('Paystack transfer initiation timed out', {
+                    operation: 'initiateTransfer',
+                });
+            },
+        ],
+        [
+            'transport failure',
+            async () => {
+                throw new PaystackTransportError('Paystack transfer initiation failed', {
+                    operation: 'initiateTransfer',
+                });
+            },
+        ],
+        [
+            'invalid response',
+            async () => {
+                throw new PaystackResponseError(
+                    'Paystack transfer initiation returned an invalid response',
+                    { statusCode: 200, operation: 'initiateTransfer' }
+                );
+            },
+        ],
+        [
+            'missing transfer code',
+            async () => ({ data: {} }),
+        ],
+    ];
+
+    for (const [label, initiateTransfer] of cases) {
+        const result = await submitWithInitiation(initiateTransfer);
+        assert.equal(result.outcome, 'unknown', label);
+    }
 });
 
 test('webhook handler routes transfer events correctly', async () => {

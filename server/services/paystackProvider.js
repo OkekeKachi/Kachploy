@@ -39,12 +39,38 @@ const providerErrorFrom = (error, fallbackOperation) => {
     };
 };
 
+const DEFINITIVE_INITIATION_REJECTIONS = new Set([
+    'you cannot initiate third party payouts as a starter business',
+]);
+
+const isDefinitiveInitiationRejection = (error, fallbackOperation) => {
+    if (!error || typeof error !== 'object') return false;
+
+    const operation = error.operation || fallbackOperation;
+    return (
+        operation === 'initiateTransfer'
+        && error.code === 'PAYSTACK_HTTP_ERROR'
+        && error.statusCode === 400
+        && typeof error.providerMessage === 'string'
+        && DEFINITIVE_INITIATION_REJECTIONS.has(
+            error.providerMessage.trim().toLowerCase()
+        )
+    );
+};
+
 const codedFailure = (error, fallbackOperation) => {
     const providerError = providerErrorFrom(error, fallbackOperation);
-    return unknown(
-        error && error.code ? error.code : 'PAYSTACK_PROVIDER_ERROR',
-        providerError ? { providerError } : {}
-    );
+    const failureReason =
+        error && error.code ? error.code : 'PAYSTACK_PROVIDER_ERROR';
+    const outcome = isDefinitiveInitiationRejection(error, fallbackOperation)
+        ? 'failed'
+        : 'unknown';
+
+    return normalizeProviderOutcome({
+        outcome,
+        failureReason,
+        ...(providerError ? { providerError } : {}),
+    }) || unknown(failureReason, providerError ? { providerError } : {});
 };
 
 const createPaystackProvider = (options = {}) => {
