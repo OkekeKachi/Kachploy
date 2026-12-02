@@ -30,6 +30,7 @@ const safeText = (value) =>
 const PROVIDER_ERROR_OPERATIONS = Object.freeze([
     'createRecipient',
     'initiateTransfer',
+    'finalizeTransfer',
     'getTransfer',
     'listBanks',
     'resolveAccount',

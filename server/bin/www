@@ -8,6 +8,7 @@ var app = require('../app');
 var debug = require('debug')('server:server');
 var http = require('http');
 var { getSecurityConfig, applyHttpTimeouts } = require('../config/security');
+var { startReconciliationScheduler } = require('../services/reconciliationScheduler');
 
 /**
  * Get port from environment and store in Express.
@@ -21,6 +22,11 @@ app.set('port', port);
  */
 
 var server = applyHttpTimeouts(http.createServer(app), getSecurityConfig());
+
+// Started per process so a single instance recovers stranded releases without
+// waiting for a webhook or an operator. The timer is unref'd, so it never keeps
+// the process alive on its own. RELEASE_RECONCILIATION_INTERVAL_MS=0 disables it.
+var reconciliationScheduler;
 
 /**
  * Listen on provided port, on all network interfaces.
@@ -88,4 +94,13 @@ function onListening() {
     ? 'pipe ' + addr
     : 'port ' + addr.port;
   debug('Listening on ' + bind);
+
+  reconciliationScheduler = startReconciliationScheduler();
+  if (reconciliationScheduler.started) {
+    debug(
+      'Release reconciliation scheduler every ' +
+        reconciliationScheduler.intervalMs +
+        ' ms'
+    );
+  }
 }

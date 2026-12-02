@@ -11,6 +11,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { PaystackConfigurationError } = require('../config/paystack');
 const paystackTransferService = require('../services/paystackTransferService');
+const { createPaystackProvider } = require('../services/paystackProvider');
 
 const RELEASE_ID = 'rel_ms-1';
 const ATTEMPT_NUMBER = 1;
@@ -370,6 +371,30 @@ test('Live Mode getTransferOutcome with providerEnvironment live succeeds', asyn
             providerEnvironment: 'live',
         });
         assert.strictEqual(outcome.outcome, 'succeeded');
+    } finally {
+        process.env.PAYSTACK_MODE = origMode;
+        if (orig !== undefined) process.env.PAYSTACK_SECRET_KEY = orig;
+    }
+});
+
+test('Live Mode provider lookup defaults to the configured live environment', async () => {
+    const orig = process.env.PAYSTACK_SECRET_KEY;
+    const origMode = process.env.PAYSTACK_MODE;
+    process.env.PAYSTACK_MODE = 'live';
+    process.env.PAYSTACK_SECRET_KEY = 'sk_live_FakeKey';
+    try {
+        const { client, calls } = stubClient();
+        const provider = createPaystackProvider({ client });
+        const result = await provider.lookupReleaseOutcome({
+            releaseId: 'rel_ms-1',
+            attemptId: 'att-1',
+            attemptNumber: ATTEMPT_NUMBER,
+            transferReference: 'rel_ms-1_attempt_1',
+            currency: 'NGN',
+            amountMinor: 50000,
+        });
+        assert.strictEqual(result.outcome, 'succeeded');
+        assert.strictEqual(calls.getTransfer, 1);
     } finally {
         process.env.PAYSTACK_MODE = origMode;
         if (orig !== undefined) process.env.PAYSTACK_SECRET_KEY = orig;

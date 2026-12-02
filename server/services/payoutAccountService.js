@@ -1,6 +1,7 @@
 'use strict';
 
 const clock = require('../config/clock');
+const { getPaystackMode } = require('../config/paystack');
 const payoutAccountRepository = require('../repositories/payoutAccountRepository');
 const transferService = require('./paystackTransferService');
 
@@ -36,6 +37,8 @@ class PayoutAccountProviderError extends Error {
 }
 
 const normalizeText = (value) => (typeof value === 'string' ? value.trim() : '');
+
+const normalizeEnvironment = (value) => (value === 'live' ? 'live' : 'test');
 
 const getTransferProvider = (options = {}) => options.provider || transferService;
 
@@ -87,6 +90,11 @@ const toSummary = (account) => {
 const getPayoutAccountSummary = async (uid) => {
     const snapshot = await payoutAccountRepository.getPayoutAccount(uid);
     return toSummary(snapshot.exists ? snapshot.data() : null);
+};
+
+const getPayoutAccountSummaryForCurrentEnvironment = async (uid, options = {}) => {
+    const account = await ensurePayoutAccountForCurrentEnvironment(uid, options);
+    return toSummary(account);
 };
 
 const getSupportedBanks = async (options = {}) => {
@@ -155,7 +163,84 @@ const getFullPayoutAccount = async (uid) => {
         bankCode: String(account.bankCode),
         bankName: normalizeText(account.bankName) || null,
         accountName: normalizeText(account.accountName),
+        providerEnvironment: normalizeEnvironment(account.providerEnvironment),
     };
+};
+
+/**
+ * Returns the stored payout account, re-verifying it against Paystack when this
+ * server has switched from Test Mode to Live Mode since the account was saved.
+ *
+ * A Test Mode resolution says nothing about whether the account is valid for a
+ * live transfer, and the account name Paystack resolves can differ between
+ * modes. The live re-resolution is deliberately lazy -- it happens immediately
+ * before a live payout is approved, not on every read -- and a failure aborts
+ * the approval rather than moving money to an account verified only in Test
+ * Mode.
+ */
+const ensurePayoutAccountForCurrentEnvironment = async (uid, options = {}) => {
+    const account = await getFullPayoutAccount(uid);
+    if (!account) return null;
+
+    const current = getPaystackMode();
+    if (current !== 'live' || account.providerEnvironment === 'live') {
+        return account;
+    }
+
+    const resolved = await resolvePayoutAccount(
+        {
+            bankAccountNumber: account.bankAccountNumber,
+            bankCode: account.bankCode,
+        },
+        options
+    );
+    const updatedAt = clock.now();
+    await payoutAccountRepository.savePayoutAccount(uid, {
+        uid,
+        ...resolved,
+        providerEnvironment: current,
+        updatedAt,
+    });
+
+    return { ...resolved, providerEnvironment: current };
+};
+
+/**
+ * Approval-time confirmation check. The displayed destination is the masked
+ * summary of the account that belongs to the employee and has just been
+ * re-resolved for the server's current Paystack environment. A confirmation is
+ * accepted only when it matches that account exactly; the full account number
+ * is never returned to the caller or included in the confirmation payload.
+ */
+const confirmPayoutAccountForApproval = async (uid, confirmation, options = {}) => {
+    const account = await ensurePayoutAccountForCurrentEnvironment(uid, options);
+    if (!account) {
+        return {
+            confirmed: false,
+            reason: 'PAYOUT_ACCOUNT_MISSING',
+            payoutAccount: { configured: false },
+        };
+    }
+
+    const payoutAccount = toSummary(account);
+    const input = confirmation && typeof confirmation === 'object' && !Array.isArray(confirmation)
+        ? confirmation
+        : {};
+    const accountName = normalizeText(input.accountName);
+    const accountNumberLast4 = normalizeText(input.accountNumberLast4);
+
+    if (
+        accountName !== payoutAccount.accountName
+        || accountNumberLast4 !== payoutAccount.accountNumberLast4
+    ) {
+        return {
+            confirmed: false,
+            reason: 'PAYOUT_ACCOUNT_CONFIRMATION_MISMATCH',
+            payoutAccount,
+        };
+    }
+
+    return { confirmed: true, account, payoutAccount };
 };
 
 const savePayoutAccount = async (uid, input, options = {}) => {
@@ -164,6 +249,7 @@ const savePayoutAccount = async (uid, input, options = {}) => {
     await payoutAccountRepository.savePayoutAccount(uid, {
         uid,
         ...account,
+        providerEnvironment: getPaystackMode(),
         updatedAt,
     });
     return getPayoutAccountSummary(uid);
@@ -175,8 +261,11 @@ module.exports = {
     PayoutAccountProviderError,
     normalizePayoutAccount,
     getPayoutAccountSummary,
+    getPayoutAccountSummaryForCurrentEnvironment,
     getSupportedBanks,
     resolvePayoutAccount,
     getFullPayoutAccount,
+    ensurePayoutAccountForCurrentEnvironment,
+    confirmPayoutAccountForApproval,
     savePayoutAccount,
 };

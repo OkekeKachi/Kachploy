@@ -16,6 +16,7 @@ const {
     normalizeProviderOutcome,
 } = require('./releaseProvider');
 const accountingLifecycleService = require('./accountingLifecycleService');
+const { fingerprintPayoutAccount } = require('./payoutAccountFingerprint');
 const {
     getPaystackMode,
     isLiveMode,
@@ -63,7 +64,13 @@ const requireEligible = async (release) => {
 const providerIdFor = (provider) =>
     safeText(provider.providerId) || safeText(provider.id) || 'injected-release-provider';
 
-const buildAttemptDocument = (release, attemptNumber, claimedAt, providerId) => ({
+const buildAttemptDocument = (
+    release,
+    attemptNumber,
+    claimedAt,
+    providerId,
+    context = {}
+) => ({
     releaseId: release.id,
     attemptNumber,
     status: 'created',
@@ -77,7 +84,11 @@ const buildAttemptDocument = (release, attemptNumber, claimedAt, providerId) => 
     employeeId: release.employeeId,
     amountMinor: release.amountMinor,
     currency: release.currency,
+    providerEnvironment: release.providerEnvironment || 'test',
     transferReference: releaseTransferReference(release.id, attemptNumber),
+    ...(context.payoutAccountFingerprint
+        ? { payoutAccountFingerprint: context.payoutAccountFingerprint }
+        : {}),
     submissionClaimedAt: claimedAt,
     createdAt: claimedAt,
     updatedAt: claimedAt,
@@ -411,6 +422,9 @@ const submitReleaseAttempt = async (releaseId, options = {}) => {
     // HTTP body or query string. The repository verifies it against the
     // persisted Stage 2C authorization before any write.
     const retryActorUid = safeText(options.retryActorUid);
+    const payoutAccountFingerprint = options.payoutAccount
+        ? fingerprintPayoutAccount(options.payoutAccount)
+        : null;
 
     const claim = await releaseRepository.claimAttemptForSubmission({
         releaseId,
@@ -418,7 +432,9 @@ const submitReleaseAttempt = async (releaseId, options = {}) => {
         claimedAt,
         retryActorUid,
         buildAttempt: (currentRelease, number, at) =>
-            buildAttemptDocument(currentRelease, number, at, providerId),
+            buildAttemptDocument(currentRelease, number, at, providerId, {
+                payoutAccountFingerprint,
+            }),
         buildEvents: buildClaimEvents,
     });
 
@@ -472,7 +488,19 @@ attemptNumber),
     let providerResult;
     try {
         providerResult = normalizeProviderOutcome(
-            await provider.submitRelease(providerInput)
+            await provider.submitRelease(providerInput, {
+                onRecipientCreated: async (recipientCode) => {
+                    const recorded = await releaseRepository.recordAttemptRecipient({
+                        releaseId,
+                        attemptNumber,
+                        recipientCode,
+                        recordedAt: clock.now(),
+                    });
+                    if (!recorded.recorded) {
+                        throw new Error('release recipient could not be recorded');
+                    }
+                },
+            })
         );
     } catch (error) {
         providerResult = null;

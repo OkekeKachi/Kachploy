@@ -134,6 +134,33 @@ Notes:
 
 Never commit `.env` files or Firebase service-account credentials. They are gitignored; keep them that way.
 
+### Deploying on Render (backend) and Vercel (frontend)
+
+The backend and frontend are deployed separately and configured from different variable sets.
+
+**Render — `server/` (private, server-only variables):**
+
+- Build command: `cd server && npm ci`
+- Start command: `cd server && npm start` (runs `node ./bin/www`; read `PORT` from Render)
+- Health check path: `/health`; readiness path: `/ready`
+- Set `NODE_ENV=production`.
+- Set `CORS_ORIGINS` to the exact Vercel production URL (for example `https://kachploy.vercel.app`), comma-separated for multiple origins. Preview deployment URLs are unique per build; add them explicitly or they will be refused.
+- Set `TRUST_PROXY=1` when Render terminates TLS in front of the app (a single proxy hop). Re-check this value if the topology changes.
+- Set `PAYSTACK_MODE`, `PAYSTACK_SECRET_KEY` and `PAYSTACK_LIVE_PAYOUTS_ENABLED` here. For live money, see “Activating Live Mode and real payouts” below.
+- Set `CLOUDINARY_*` here. The Cloudinary secret is server-only.
+- The Firebase service-account JSON is **not** an environment variable. Mount it as a Render secret file and point `FIREBASE_SERVICE_ACCOUNT_PATH` at the mounted path. Do not inline the JSON in a public variable.
+
+**Vercel — `client/` (public build-time variables only):**
+
+- Framework preset: Vite. Build command `npm run build`; output `dist`.
+- Set only `VITE_*` variables. Vite inlines them into the browser bundle, so they are **public** and must never hold secrets.
+- Required: `VITE_API_URL` pointing at the Render backend origin (for example `https://<render-service>.onrender.com`). The production build fails without it.
+- Required for auth: the public `VITE_FIREBASE_*` web config values. These identify the Firebase project; they are not secrets.
+- Because `VITE_API_URL` is compiled in, changing the backend URL requires a new Vercel build.
+- SPA routing: configure a rewrite of unknown paths to `/index.html`.
+
+Do not put `PAYSTACK_SECRET_KEY`, `CLOUDINARY_API_SECRET` or the Firebase service-account JSON in Vercel or in any `VITE_*` variable. They belong only on Render.
+
 ### Paystack safety
 
 Staging must remain in **Test Mode**:
@@ -158,9 +185,46 @@ Register the deployed backend URL in the Paystack dashboard, for example `https:
 2. Paystack must be able to reach the URL over HTTPS.
 3. Use the dashboard's test-event delivery to verify connectivity after deployment.
 
+Paystack Server Approval URL:
+
+```text
+POST /payments/paystack/transfer-approval
+```
+
+This is a separate, public endpoint for Paystack's server-side transfer approval. Register the full deployed URL in the matching Paystack environment, for example `https://<backend-host>/payments/paystack/transfer-approval`. Use the Test Mode URL with the Test Mode account and the Live Mode URL with the Live Mode account. Paystack must be able to reach it over HTTPS. The production hostname must be confirmed before registering it.
+
+Paystack does not sign this callback. The handler therefore treats the body as an untrusted claim and authorises it only against persisted state:
+
+- `reference`, `amount` (integer kobo), `currency` (`NGN`) and `recipient` must match the current release attempt, the current payout account snapshot and the active environment.
+- The release must still be `in_flight` or `needs_review`, the attempt must still be the current claimed attempt, and the release must still pass the eligibility checks.
+- `200 {}` means approved or an identical replay; `400 {}` means rejected, including malformed input, unknown or superseded attempts, changed payout details, ineligible releases and storage failures.
+- The handler records the decision and audit event only. It never completes, reconciles or pays the transfer; the webhook or reconciliation worker remains responsible for the final outcome.
+- Approvals are idempotent by a fingerprint of the callback details and attempt. A conflicting replay is rejected rather than overwriting the first decision.
+
 **Cross-environment risk:** development and staging both use Paystack Test Mode. If they share a Test account or webhook endpoint, one deployment's Test event can reconcile a payment record in the other deployment. A separate Test Mode account or verified webhook isolation is still outstanding. Shared Firebase access makes this more consequential because both deployments also share the same Firestore data.
 
 Passing automated tests does not establish Paystack production approval, live-mode readiness, or suitability for real-money transactions.
+
+### Activating Live Mode and real payouts
+
+Live Mode requires both server configuration and approval in the Paystack dashboard. The server cannot grant either; these are external, human steps.
+
+Server configuration:
+
+1. Set `PAYSTACK_MODE=live`.
+2. Set `PAYSTACK_SECRET_KEY` to a Live Mode secret key beginning with `sk_live_`. A prefix/mode mismatch is refused at request time; there is no fallback between modes.
+3. Set `PAYSTACK_LIVE_PAYOUTS_ENABLED=true` only when payouts are intended. It is a separate opt-in: even in Live Mode, transfers stay blocked unless this is exactly `true`.
+4. Register the deployed webhook URL in the **Live** Paystack dashboard, for example `https://<backend-host>/payments/webhook`. Test Mode and Live Mode webhooks are separate endpoints delivered to the same route; the server rejects a Live event that targets a Test payment record (and vice versa).
+
+External Paystack dashboard requirements (must be completed by the account owner; not automated in this repository):
+
+1. Complete Paystack business activation for the account that owns the Live keys. Transfers are not available to unverified or “Starter” accounts.
+2. Enable Transfers for the business and confirm the settlement/balance arrangement that funds payouts. Payouts are sent from the Paystack balance.
+3. Decide and configure transfer OTP/approval. If OTP transfers are enabled, a transfer reports `otp` and stays `needs_review` until an administrator submits the one-time code with `POST /admin/releases/:releaseId/finalize-transfer` (requires the Firebase `admin === true` claim). The code is forwarded to Paystack and never stored or logged. If Dashboard approval uses a Server Approval URL, register `https://<backend-host>/payments/paystack/transfer-approval` in the matching environment; the endpoint validates the claimed transfer but never completes it. A transfer parked for dashboard approval needs no API call; it stays in flight until the webhook or reconciliation observes the result. Transient `abandoned`, `blocked` and `rejected` states are treated as definitive failures.
+4. Provide the correct bank account details for each freelancer. An account saved in Test Mode is re-verified against the Live API immediately before a live payout is approved, so the Live-resolved account name is used; if that re-verification fails, the approval is refused.
+5. Keep a way to reconcile payouts against the Paystack dashboard. If a transfer outcome is ambiguous, reconciliation reports it as `needs_review` rather than marking it paid or failed. The server also runs the reconciliation worker automatically every `RELEASE_RECONCILIATION_INTERVAL_MS` (default 60 seconds; set `0` to disable). Each process runs its own timer; the decisions are idempotent, so running multiple instances is safe. `POST /releases/:releaseId/reconcile` remains available for an immediate check.
+
+Before switching real money on, verify with a small live transaction and confirm the Double-Entry journal posts commission and net payout correctly, the webhook is received and verified, and the transfer appears in the Paystack dashboard.
 
 ### Cloudinary isolation
 
@@ -206,7 +270,7 @@ Production rate-limit defaults, per 15-minute window:
 | Upload | 30 |
 | Webhook | 120 |
 
-`/health`, `/ready` and `/payments/webhook` are skipped by the general limiter; the webhook has its own limiter. Rate-limit counters are in memory and are per server process. A multi-instance deployment needs a shared rate-limit store, which is not implemented here. Review the limits and the trusted-proxy setting after the hosting provider and instance count are known.
+`/health`, `/ready`, `/payments/webhook` and `/payments/paystack/transfer-approval` are skipped by the general limiter; each provider callback has its own limiter. Rate-limit counters are in memory and are per server process. A multi-instance deployment needs a shared rate-limit store, which is not implemented here. Review the limits and the trusted-proxy setting after the hosting provider and instance count are known.
 
 Health and readiness endpoints are public and unauthenticated:
 
@@ -253,7 +317,7 @@ Server checks:
 
 ```bash
 cd server
-node --test test/paystack-config.test.js test/paystack-webhook.test.js test/security-hardening.test.js test/cloudinary-isolation.test.js
+node --test test/paystack-config.test.js test/paystack-webhook.test.js test/paystack-transfer-approval.test.js test/security-hardening.test.js test/cloudinary-isolation.test.js
 npm test
 ```
 
@@ -272,8 +336,8 @@ To confirm the production frontend points at staging, build with the staging `VI
 
 Known server test status:
 
-- Total: 1,296 tests
-- Passed: 1,294
-- Failed: 2
+- Total: 1,326 tests
+- Passed: 1,326
+- Failed: 0
 
-The two failures are in `server/test/firebase-credential.test.js` and are caused by the previously documented Firebase Admin singleton/test-isolation issue. The complete server suite is **not** fully green.
+The complete server suite is green (`server/test/*.test.js` under Node 20).

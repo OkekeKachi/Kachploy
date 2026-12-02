@@ -157,6 +157,7 @@ function createFakePaystackTransfer() {
   const queues = {
     createRecipient: [],
     initiateTransfer: [],
+    finalizeTransfer: [],
     getTransfer: [],
     listBanks: [],
     resolveAccount: [],
@@ -201,6 +202,7 @@ function createFakePaystackTransfer() {
       return {
         createRecipient: (...args) => invoke('createRecipient', args),
         initiateTransfer: (...args) => invoke('initiateTransfer', args),
+        finalizeTransfer: (...args) => invoke('finalizeTransfer', args),
         getTransfer: (...args) => invoke('getTransfer', args),
         listBanks: (...args) => invoke('listBanks', args),
         resolveAccount: (...args) => invoke('resolveAccount', args),

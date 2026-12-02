@@ -272,8 +272,10 @@ export const fetchRelease = async (releaseId) => {
     return res.data;
 };
 
-export const approveRelease = async (releaseId) => {
-    const res = await api.post(`/releases/${releaseId}/approve`, {});
+export const approveRelease = async (releaseId, confirmPayoutAccount) => {
+    const res = await api.post(`/releases/${releaseId}/approve`, {
+        confirmPayoutAccount,
+    });
     return res.data;
 };
 

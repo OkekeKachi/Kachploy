@@ -23,6 +23,7 @@
 // converted into failure, and a claimed attempt is never submitted again.
 
 const clock = require('../config/clock');
+const { getPaystackMode } = require('../config/paystack');
 const {
     isValidDocumentId,
     releaseEventId,
@@ -53,6 +54,15 @@ const fail = (message, code) => {
 
 const safeText = (value) =>
     typeof value === 'string' && value.trim() ? value.trim() : undefined;
+
+// A release belongs to the mode in which it was created. Records written
+// before the tag existed are Test Mode, matching submission and verification.
+// Reconciliation never writes across that boundary: a Test process cannot
+// mutate a Live release, and a Live process cannot mutate a legacy Test one.
+const releaseEnvironmentOf = (release) => release.providerEnvironment || 'test';
+const expectedEnvironment = (options = {}) => options.environment || getPaystackMode();
+const environmentMatches = (release, options = {}) =>
+    releaseEnvironmentOf(release) === expectedEnvironment(options);
 
 const RECONCILABLE_RELEASE_STATUSES = Object.freeze([
     'in_flight',
@@ -267,9 +277,12 @@ const withStaleness = (attempt, staleAfterMs, nowMs) => {
 const listStrandedReleases = async (options = {}) => {
     const staleAfterMs = reconciliationStaleAfterMs(options.staleAfterMs);
     const nowMs = clock.nowMs();
+    const expected = expectedEnvironment(options);
     const releases = toPlain(
         await releaseRepository.listReleasesByStatus('in_flight')
-    ).sort(byUpdatedAt);
+    )
+        .filter((release) => releaseEnvironmentOf(release) === expected)
+        .sort(byUpdatedAt);
 
     const stranded = [];
     for (const release of releases) {
@@ -291,10 +304,13 @@ const listStrandedReleases = async (options = {}) => {
     return stranded;
 };
 
-const listReviewReleases = async (limit) => {
+const listReviewReleases = async (limit, options = {}) => {
+    const expected = expectedEnvironment(options);
     const releases = toPlain(
         await releaseRepository.listReleasesByStatus('needs_review')
-    ).sort(byUpdatedAt);
+    )
+        .filter((release) => releaseEnvironmentOf(release) === expected)
+        .sort(byUpdatedAt);
     return releases.slice(0, normalizeLimit(limit));
 };
 
@@ -305,20 +321,25 @@ const listReviewReleases = async (limit) => {
  * kept separate from the provider-reconciliation discovery lists so a terminal
  * release can never be re-submitted or have its outcome inferred from a lookup.
  */
-const listSucceededReleasesForAccounting = async (limit) => {
+const listSucceededReleasesForAccounting = async (limit, options = {}) => {
+    const expected = expectedEnvironment(options);
     const releases = toPlain(
         await releaseRepository.listReleasesByStatus('succeeded')
-    ).sort(byUpdatedAt);
+    )
+        .filter((release) => releaseEnvironmentOf(release) === expected)
+        .sort(byUpdatedAt);
     return releases.slice(0, normalizeLimit(limit));
 };
 
-const listSucceededReleasesAfterId = async (limit, afterId) => {
+const listSucceededReleasesAfterId = async (limit, afterId, options = {}) => {
+    const expected = expectedEnvironment(options);
     const releases = toPlain(
         await releaseRepository.listReleasesByStatus('succeeded')
     )
         .filter(
             (release) =>
-                typeof afterId !== 'string' || release.id > afterId
+                releaseEnvironmentOf(release) === expected &&
+                (typeof afterId !== 'string' || release.id > afterId)
         )
         .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     return releases.slice(0, normalizeLimit(limit));
@@ -326,7 +347,7 @@ const listSucceededReleasesAfterId = async (limit, afterId) => {
 
 const listReleasesNeedingReview = async (actor, options = {}) => {
     assertAdminActor(actor);
-    return listReviewReleases(options.limit);
+    return listReviewReleases(options.limit, options);
 };
 
 const listStaleAttempts = async (actor, options = {}) => {
@@ -388,6 +409,8 @@ const inspectRelease = async (actor, releaseId, options = {}) => {
         releaseStaleness,
         stranded: release.status === 'in_flight' && releaseStaleness.stale,
         needsReview: release.status === 'needs_review',
+        providerEnvironment: releaseEnvironmentOf(release),
+        expectedEnvironment: expectedEnvironment(options),
     };
 };
 
@@ -401,6 +424,7 @@ const providerIdentityFor = (release, attempt) => ({
 
 const providerLookupInput = (release, attempt) => ({
     ...providerIdentityFor(release, attempt),
+    providerEnvironment: release.providerEnvironment,
     idempotencyKey: attempt.id,
     providerReference: attempt.providerReference,
     transferReference: attempt.transferReference,
@@ -734,11 +758,22 @@ const decideReconciliation = (currentRelease, currentAttempt, lookup, context) =
 
 const reconcileRelease = async (releaseId, options = {}) => {
     const release = await loadRelease(releaseId);
+    if (!environmentMatches(release, options)) {
+        return {
+            reconciled: false,
+            reason: 'environment-mismatch',
+            status: release.status,
+            release,
+            providerEnvironment: releaseEnvironmentOf(release),
+            expectedEnvironment: expectedEnvironment(options),
+        };
+    }
     if (!RECONCILABLE_RELEASE_STATUSES.includes(release.status)) {
         return {
             reconciled: false,
             reason: 'not-reconcilable',
             status: release.status,
+
             release,
         };
     }
@@ -746,7 +781,8 @@ const reconcileRelease = async (releaseId, options = {}) => {
     if (ACCOUNTING_ONLY_RELEASE_STATUSES.includes(release.status)) {
         const accounting =
             await accountingLifecycleService.reconcileReleaseAccounting(
-                releaseId
+                releaseId,
+                options
             );
         return {
             reconciled: true,
@@ -912,7 +948,7 @@ const reconcileRelease = async (releaseId, options = {}) => {
     };
 };
 
-const resolveReleaseByAdmin = async (releaseId, input = {}, actor) => {
+const resolveReleaseByAdmin = async (releaseId, input = {}, actor, options = {}) => {
     const adminUid = assertAdminActor(actor);
     const action = normalizeAdminAction(input);
     const outcome = input.outcome;
@@ -924,6 +960,12 @@ const resolveReleaseByAdmin = async (releaseId, input = {}, actor) => {
     }
 
     const release = await loadRelease(releaseId);
+    if (!environmentMatches(release, options)) {
+        fail(
+            'release belongs to a different Paystack environment',
+            'RELEASE_RECONCILIATION_ENVIRONMENT_MISMATCH'
+        );
+    }
     if (release.status !== 'needs_review') {
         fail(
             'only a release under review can be explicitly resolved',
@@ -983,10 +1025,17 @@ const resolveReleaseByAdmin = async (releaseId, input = {}, actor) => {
     };
 };
 
-const authorizeRetry = async (releaseId, input = {}, actor) => {
+const authorizeRetry = async (releaseId, input = {}, actor, options = {}) => {
     const adminUid = assertAdminActor(actor);
     const action = normalizeAdminAction(input);
     const release = await loadRelease(releaseId);
+
+    if (!environmentMatches(release, options)) {
+        fail(
+            'release belongs to a different Paystack environment',
+            'RELEASE_RECONCILIATION_ENVIRONMENT_MISMATCH'
+        );
+    }
 
     if (release.status !== 'failed') {
         fail(
@@ -1061,6 +1110,7 @@ const authorizeRetry = async (releaseId, input = {}, actor) => {
                             authorizationStatus: 'authorized',
                             eventType: 'release_retry_authorized',
                             actorId: adminUid,
+                            action: 'retry',
                             reason: action.reason,
                             evidence: {
                                 source: action.evidence.source,
@@ -1101,17 +1151,26 @@ const repairSucceededReleaseAccounting = async (options = {}) => {
         typeof options.afterId === 'string' ? options.afterId : undefined;
     const releases = await listSucceededReleasesAfterId(
         batchSize,
-        afterId
+        afterId,
+        options
     );
     const results = [];
 
     for (const release of releases) {
         try {
+            if (!environmentMatches(release, options)) {
+                results.push({
+                    releaseId: release.id,
+                    skipped: 'environment-mismatch',
+                });
+                continue;
+            }
             results.push({
                 releaseId: release.id,
                 accounting:
                     await accountingLifecycleService.reconcileReleaseAccounting(
-                        release.id
+                        release.id,
+                        options
                     ),
             });
         } catch (error) {
@@ -1146,8 +1205,8 @@ const runReconciliationWorker = async (options = {}) => {
     const staleAfterMs = reconciliationStaleAfterMs(options.staleAfterMs);
     const batchSize = reconciliationBatchSize(options.batchSize);
     const [stranded, review] = await Promise.all([
-        listStrandedReleases({ staleAfterMs }),
-        listReviewReleases(batchSize),
+        listStrandedReleases({ ...options, staleAfterMs }),
+        listReviewReleases(batchSize, options),
     ]);
 
     const releaseIds = [];
@@ -1164,6 +1223,7 @@ const runReconciliationWorker = async (options = {}) => {
         try {
             results.push(
                 await reconcileRelease(releaseId, {
+                    ...options,
                     provider: options.provider,
                     staleAfterMs,
                     actor: options.actor,
@@ -1184,6 +1244,7 @@ const runReconciliationWorker = async (options = {}) => {
         options.repairSucceededAccounting === false
             ? { examined: 0, batchSize, results: [] }
             : await repairSucceededReleaseAccounting({
+                  ...options,
                   batchSize,
                   afterId: options.accountingAfterId,
               });

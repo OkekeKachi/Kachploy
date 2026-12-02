@@ -286,6 +286,23 @@ const ReleasePanel = ({ employmentId, currentUid, reloadToken = 0 }) => {
             const action = targetAction(release);
 
             if (action === 'approve') {
+                const payoutAccount = workspace.payoutAccount || {};
+                if (!payoutAccount.accountName || !payoutAccount.accountNumberLast4) {
+                    throw new Error(
+                        'The employee must add a verified payout account first.'
+                    );
+                }
+                const confirmed = window.confirm(
+                    `Approve this release and send ${formatKoboAsNaira(
+                        targetAmountMinor(target)
+                    )} to ${payoutAccount.accountName} (account ending ${
+                        payoutAccount.accountNumberLast4
+                    })?`
+                );
+                if (!confirmed) {
+                    return;
+                }
+
                 let releaseId = release?.releaseId || target.releaseId;
                 if (!release) {
                     const created = await createReleaseRequest(
@@ -295,7 +312,10 @@ const ReleasePanel = ({ employmentId, currentUid, reloadToken = 0 }) => {
                     releaseId = created.release?.id || releaseId;
                 }
 
-                const result = await approveRelease(releaseId);
+                const result = await approveRelease(releaseId, {
+                    accountName: payoutAccount.accountName,
+                    accountNumberLast4: payoutAccount.accountNumberLast4,
+                });
                 if (result.outcome === 'succeeded') {
                     setNotice('Payout sent and confirmed by the provider.');
                 } else if (result.outcome === 'failed') {
@@ -372,7 +392,7 @@ const ReleasePanel = ({ employmentId, currentUid, reloadToken = 0 }) => {
                         <p className="font-medium text-foreground">Payout account</p>
                         {payoutReady ? (
                             <p className="mt-1 text-sm text-foreground-muted">
-                                {isEmployee && workspace.payoutAccount.accountNumberLast4
+                                {workspace.payoutAccount.accountNumberLast4
                                     ? `${workspace.payoutAccount.accountName || 'Account'} ending ${workspace.payoutAccount.accountNumberLast4}`
                                     : 'The employee has added a payout account.'}
                             </p>

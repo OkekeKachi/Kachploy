@@ -27,6 +27,7 @@
  *
  *   POST /transferrecipient           createRecipient(payload)
  *   POST /transfer                    initiateTransfer(payload)
+ *   POST /transfer/finalize           finalizeTransfer({ transfer_code, otp })
  *   GET  /transfer/verify/:reference  getTransfer(reference)
  *   GET  /bank?currency=NGN           listBanks({ currency })
  *   GET  /bank/resolve?...            resolveAccount(accountNumber, bankCode)
@@ -141,6 +142,7 @@ class PaystackResponseError extends PaystackClientError {
 const OPERATIONS = {
     createRecipient: 'recipient creation',
     initiateTransfer: 'transfer initiation',
+    finalizeTransfer: 'transfer finalization',
     getTransfer: 'transfer retrieval',
     listBanks: 'bank list retrieval',
     resolveAccount: 'account resolution',
@@ -241,6 +243,22 @@ const assertIdentifier = (value, field) => {
         throw new TypeError(`${field} must be a non-empty string`);
     }
     return value.trim();
+};
+
+/**
+ * Paystack transfer OTPs are short numeric codes. The exact length is the
+ * provider's rule, so this only enforces "digits, bounded length" and never
+ * echoes the value in an error.
+ */
+const assertOtp = (value) => {
+    if (typeof value !== 'string') {
+        throw new TypeError(`otp must be a string, got type ${typeof value}`);
+    }
+    const trimmed = value.trim();
+    if (!/^\d{4,12}$/.test(trimmed)) {
+        throw new TypeError('otp must be a 4-12 digit code');
+    }
+    return trimmed;
 };
 
 /**
@@ -422,6 +440,25 @@ const createPaystackTransferClient = function(fetchImpl, timeoutMs = DEFAULT_TIM
             body: payload,
             operation: OPERATIONS.initiateTransfer,
             operationKey: 'initiateTransfer',
+        });
+    };
+
+    /**
+     * POST /transfer/finalize. Completes a transfer that Paystack placed in the
+     * `otp` state by submitting the one-time code sent to the account owner.
+     * The OTP is validated as digits only and is never echoed in an error.
+     */
+    this.finalizeTransfer = function(payload) {
+        assertPlainObjectPayload(payload);
+        return request({
+            method: 'POST',
+            url: `${PAYSTACK_BASE_URL}/transfer/finalize`,
+            body: {
+                transfer_code: assertIdentifier(payload.transfer_code, 'transfer_code'),
+                otp: assertOtp(payload.otp),
+            },
+            operation: OPERATIONS.finalizeTransfer,
+            operationKey: 'finalizeTransfer',
         });
     };
 

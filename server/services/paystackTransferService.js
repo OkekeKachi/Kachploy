@@ -86,16 +86,21 @@ const defaultInitiatePayload = (reference, amountKobo, recipient) => ({
     source: 'balance',
 });
 
+const TERMINAL_TRANSFER_FAILURES = {
+    failed: 'paystack_transfer_failed',
+    reversed: 'paystack_transfer_reversed',
+    abandoned: 'paystack_transfer_abandoned',
+    blocked: 'paystack_transfer_blocked',
+    rejected: 'paystack_transfer_rejected',
+};
+
 const mapPaystackTransferStatus = (status) => {
     const value = String(status || '').toLowerCase();
     if (value === 'success' || value === 'succeeded') {
         return { outcome: 'succeeded' };
     }
-    if (value === 'failed') {
-        return { outcome: 'failed', failureReason: 'paystack_transfer_failed' };
-    }
-    if (value === 'reversed') {
-        return { outcome: 'failed', failureReason: 'paystack_transfer_reversed' };
+    if (TERMINAL_TRANSFER_FAILURES[value]) {
+        return { outcome: 'failed', failureReason: TERMINAL_TRANSFER_FAILURES[value] };
     }
     return null;
 };
@@ -147,6 +152,64 @@ const initiateTransfer = async (
         transferCode: response.data.transfer_code,
         reference,
         status: response.data.status,
+    };
+};
+
+const normalizeTransferOtp = (value) => {
+    if (typeof value !== 'string') {
+        throw new PaystackTransferSafetyError(
+            'transfer OTP must be a string',
+            'RELEASE_TRANSFER_OTP_INVALID'
+        );
+    }
+    const otp = value.trim();
+    if (!/^\d{4,12}$/.test(otp)) {
+        throw new PaystackTransferSafetyError(
+            'transfer OTP must be a 4-12 digit code',
+            'RELEASE_TRANSFER_OTP_INVALID'
+        );
+    }
+    return otp;
+};
+
+const normalizeTransferCode = (value) => {
+    if (typeof value !== 'string' || value.trim() === '') {
+        throw new PaystackTransferSafetyError(
+            'transferCode must be a non-empty string',
+            'RELEASE_TRANSFER_CODE_MISSING'
+        );
+    }
+    return value.trim();
+};
+
+/**
+ * Completes a transfer Paystack placed in the `otp` state. This is the only
+ * operation that submits the one-time code; the code is validated, passed
+ * straight to the provider and never stored or logged.
+ */
+const finalizeTransfer = async (options = {}) => {
+    assertTransferSecretKey();
+    assertTransferEnvironment(options.providerEnvironment);
+    const transferCode = normalizeTransferCode(options.transferCode);
+    const otp = normalizeTransferOtp(options.otp);
+    const client = options.client || createPaystackTransferClient();
+    const response = await client.finalizeTransfer({
+        transfer_code: transferCode,
+        otp,
+    });
+    const data = response && response.data;
+    const mapped = mapPaystackTransferStatus(data && data.status);
+
+    return {
+        transferCode,
+        status: data && data.status,
+        outcome: mapped ? mapped.outcome : null,
+        ...(mapped && mapped.failureReason
+            ? { failureReason: mapped.failureReason }
+            : {}),
+        ...(data && typeof data.currency === 'string'
+            ? { currency: data.currency }
+            : {}),
     };
 };
 
@@ -302,6 +365,7 @@ module.exports = {
     ensureTestModeKey: assertTransferSecretKey,
     createRecipient,
     initiateTransfer,
+    finalizeTransfer,
     getTransferOutcome,
     listBanks,
     resolveBankAccount,

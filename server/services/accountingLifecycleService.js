@@ -42,6 +42,7 @@
 const releaseRepository = require('../repositories/releaseRepository');
 const journalRepository = require('../repositories/journalRepository');
 const { releaseAttemptId } = require('../config/release');
+const { getPaystackMode } = require('../config/paystack');
 const accountingService = require('./accountingService');
 
 const POSTING_FAILED = 'ACCOUNTING_LIFECYCLE_POSTING_FAILED';
@@ -462,10 +463,21 @@ const recordReleaseOutcome = async ({ releaseId, release, attempt: suppliedAttem
  * justifies. It is safe to call repeatedly and is intended for reconciliation
  * workers or a trusted internal repair command.
  */
-const reconcileReleaseAccounting = async (releaseId) => {
+const reconcileReleaseAccounting = async (releaseId, options = {}) => {
     const release = await loadRelease(releaseId);
     if (!release) {
         return { releaseId, posted: false, reason: 'ACCOUNTING_RELEASE_NOT_FOUND' };
+    }
+    const providerEnvironment = release.providerEnvironment || 'test';
+    const expectedEnvironment = options.environment || getPaystackMode();
+    if (providerEnvironment !== expectedEnvironment) {
+        return {
+            releaseId,
+            posted: false,
+            reason: 'ACCOUNTING_ENVIRONMENT_MISMATCH',
+            providerEnvironment,
+            expectedEnvironment,
+        };
     }
     return {
         releaseId,

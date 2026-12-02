@@ -178,6 +178,29 @@ test('getTransferOutcome returns null outcome for pending', async () => {
     assert.strictEqual(outcome.outcome, null);
 });
 
+test('getTransferOutcome maps abandoned, blocked and rejected to failed', async () => {
+    for (const [status, reason] of [
+        ['abandoned', 'paystack_transfer_abandoned'],
+        ['blocked', 'paystack_transfer_blocked'],
+        ['rejected', 'paystack_transfer_rejected'],
+    ]) {
+        const client = stubClient();
+        client.getTransfer = async () => ({ data: { status } });
+        const outcome = await paystackTransferService.getTransferOutcome('ref_1', { client });
+        assert.strictEqual(outcome.outcome, 'failed', `${status} must be a definite failure`);
+        assert.strictEqual(outcome.failureReason, reason);
+    }
+});
+
+test('getTransferOutcome keeps in-flight otp and received as unresolved', async () => {
+    for (const status of ['otp', 'received']) {
+        const client = stubClient();
+        client.getTransfer = async () => ({ data: { status } });
+        const outcome = await paystackTransferService.getTransferOutcome('ref_1', { client });
+        assert.strictEqual(outcome.outcome, null, `${status} must not be treated as terminal`);
+    }
+});
+
 test('normaliseProviderOutcome routes through releaseProvider path', async () => {
     const result = paystackTransferService.normaliseProviderOutcome({
         outcome: 'succeeded',

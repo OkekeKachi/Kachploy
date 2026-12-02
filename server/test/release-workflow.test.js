@@ -17,6 +17,10 @@ const {
 
 const RELEASE_ID = 'rel_ms-1';
 const TRANSFER_REFERENCE = 'rel_ms-1_attempt_1';
+const PAYOUT_CONFIRMATION = Object.freeze({
+    accountName: 'Ada Employee',
+    accountNumberLast4: '6789',
+});
 
 let client;
 let transferService;
@@ -233,7 +237,10 @@ test('the release workspace is party-only and hides an employee bank number from
     assert.equal(employerView.body.eligibility.status, 'eligible');
     assert.equal(employerView.body.targets.length, 1);
     assert.equal(employerView.body.targets[0].targetId, 'ms-1');
-    assert.deepEqual(employerView.body.payoutAccount, { configured: true });
+    assert.equal(employerView.body.payoutAccount.configured, true);
+    assert.equal(employerView.body.payoutAccount.accountName, 'Ada Employee');
+    assert.equal(employerView.body.payoutAccount.accountNumberLast4, '6789');
+    assert.equal(employerView.body.payoutAccount.bankAccountNumber, undefined);
 
     const employeeView = await employee.get('/releases/employment/emp-1');
     assert.equal(employeeView.status, 200);
@@ -284,7 +291,9 @@ test('approval requires a payout account and makes no provider call without one'
     const provider = createSimulatedReleaseProvider();
     client.app.locals.releaseProvider = provider;
 
-    const approved = await employer.post(`/releases/${RELEASE_ID}/approve`);
+    const approved = await employer.post(`/releases/${RELEASE_ID}/approve`, {
+        body: { confirmPayoutAccount: PAYOUT_CONFIRMATION },
+    });
     assert.equal(approved.status, 409);
     assert.match(approved.body.message, /payout account/i);
     assert.equal(provider.calls.length, 0);
@@ -304,7 +313,26 @@ test('approval sends the stored payout details and is idempotent', async () => {
     });
     client.app.locals.releaseProvider = provider;
 
-    const approved = await employer.post(`/releases/${RELEASE_ID}/approve`);
+    const unconfirmed = await employer.post(`/releases/${RELEASE_ID}/approve`);
+    assert.equal(unconfirmed.status, 409);
+    assert.equal(unconfirmed.body.code, 'PAYOUT_ACCOUNT_CONFIRMATION_MISMATCH');
+    assert.equal(provider.calls.length, 0);
+
+    const wrongDestination = await employer.post(`/releases/${RELEASE_ID}/approve`, {
+        body: {
+            confirmPayoutAccount: {
+                accountName: 'Ada Employee',
+                accountNumberLast4: '0000',
+            },
+        },
+    });
+    assert.equal(wrongDestination.status, 409);
+    assert.equal(wrongDestination.body.code, 'PAYOUT_ACCOUNT_CONFIRMATION_MISMATCH');
+    assert.equal(provider.calls.length, 0);
+
+    const approved = await employer.post(`/releases/${RELEASE_ID}/approve`, {
+        body: { confirmPayoutAccount: PAYOUT_CONFIRMATION },
+    });
     assert.equal(approved.status, 200);
     assert.equal(approved.body.submitted, true);
     assert.equal(approved.body.outcome, 'succeeded');
@@ -316,7 +344,9 @@ test('approval sends the stored payout details and is idempotent', async () => {
     assert.equal(provider.calls[0].bankCode, '057');
     assert.equal(provider.calls[0].accountName, 'Ada Employee');
 
-    const duplicate = await employer.post(`/releases/${RELEASE_ID}/approve`);
+    const duplicate = await employer.post(`/releases/${RELEASE_ID}/approve`, {
+        body: { confirmPayoutAccount: PAYOUT_CONFIRMATION },
+    });
     assert.equal(duplicate.status, 200);
     assert.equal(duplicate.body.submitted, false);
     assert.equal(duplicate.body.outcome, 'succeeded');
@@ -325,6 +355,48 @@ test('approval sends the stored payout details and is idempotent', async () => {
     const employeeAttempt = await employee.post(`/releases/${RELEASE_ID}/approve`);
     assert.equal(employeeAttempt.status, 403);
     assert.equal(provider.calls.length, 1);
+});
+
+test('a commission-aware payment pays out the net amount after the 5% commission', async () => {
+    seedFundedMilestone();
+    client.seed(
+        'payments',
+        'ms-1',
+        payment({
+            milestoneId: 'ms-1',
+            contractId: 'emp-1',
+            employmentId: 'emp-1',
+            employerId: 'employer-1',
+            employeeId: 'employee-1',
+            amountMinor: 500000,
+            currency: 'NGN',
+            status: 'paid',
+            netPayableMinor: 475000,
+            commissionAmountMinor: 25000,
+            commissionBps: 500,
+        })
+    );
+
+    const employer = await client.authed('employer-1');
+    const employee = await client.authed('employee-1');
+    await savePayoutAccount(employee);
+    const created = await createMilestoneRelease(employer);
+    assert.equal(created.status, 201);
+
+    const provider = createSimulatedReleaseProvider({
+        outcomes: { [RELEASE_ID]: { outcome: 'succeeded' } },
+    });
+    client.app.locals.releaseProvider = provider;
+
+    const approved = await employer.post(`/releases/${RELEASE_ID}/approve`, {
+        body: { confirmPayoutAccount: PAYOUT_CONFIRMATION },
+    });
+    assert.equal(approved.status, 200);
+    assert.equal(approved.body.outcome, 'succeeded');
+
+    assert.equal(provider.calls.length, 1);
+    assert.equal(provider.calls[0].amountMinor, 475000);
+    assert.equal(client.readDoc('releaseRequests', RELEASE_ID).amountMinor, 475000);
 });
 
 test('a transfer webhook reconciles the release and ignores unrelated references', async () => {
@@ -341,7 +413,9 @@ test('a transfer webhook reconciles the release and ignores unrelated references
     });
     client.app.locals.releaseProvider = provider;
 
-    const approved = await employer.post(`/releases/${RELEASE_ID}/approve`);
+    const approved = await employer.post(`/releases/${RELEASE_ID}/approve`, {
+        body: { confirmPayoutAccount: PAYOUT_CONFIRMATION },
+    });
     assert.equal(approved.status, 200);
     assert.equal(approved.body.outcome, 'unknown');
     assert.equal(client.readDoc('releaseRequests', RELEASE_ID).status, 'needs_review');

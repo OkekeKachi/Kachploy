@@ -441,3 +441,67 @@ test('Test Mode payouts are never gated', async () => {
   assert.equal(submitted.outcome, 'succeeded');
   assert.equal(client.readDoc('releaseRequests', RELEASE_ID).providerEnvironment, 'test');
 });
+
+test('a live payout re-verifies a payout account saved in Test Mode', async () => {
+  client.paystackTransfer.reset();
+  seedFundedMilestone({ paymentOverrides: { providerEnvironment: 'live' } });
+  client.seed('payoutAccounts', 'employee-1', {
+    uid: 'employee-1',
+    bankAccountNumber: '0123456789',
+    bankCode: '057',
+    bankName: 'Access Bank',
+    accountName: 'Ada Test',
+    providerEnvironment: 'test',
+    updatedAt: { _seconds: 1767225600, _nanoseconds: 0 },
+  });
+
+  process.env[MODE_ENV] = 'live';
+  process.env[SECRET_KEY_ENV] = FAKE_LIVE_KEY;
+  process.env[LIVE_PAYOUTS_ENV] = 'true';
+
+  await releaseService.createReleaseRequest({ targetType: 'milestone', targetId: 'ms-1' });
+
+  client.paystackTransfer.respondWithBanks([
+    { name: 'Access Bank', code: '057', currency: 'NGN' },
+  ]);
+  client.paystackTransfer.respondWithAccountName('Ada Live');
+  client.paystackTransfer.queue('createRecipient', () => ({
+    status: true,
+    data: { recipient_code: 'RCP_live_1' },
+  }));
+  client.paystackTransfer.queue('initiateTransfer', () => ({
+    status: true,
+    data: {
+      transfer_code: 'trf_live_1',
+      status: 'success',
+      reference: 'rel_ms-1_attempt_1',
+    },
+  }));
+
+  const approved = await employerApi.post(`/releases/${RELEASE_ID}/approve`, {
+    body: {
+      confirmPayoutAccount: {
+        accountName: 'Ada Live',
+        accountNumberLast4: '6789',
+      },
+    },
+  });
+
+  assert.equal(approved.status, 200);
+  assert.equal(approved.body.outcome, 'succeeded');
+
+  const resolveCall = client.paystackTransfer.calls.find(
+    (call) => call.operation === 'resolveAccount'
+  );
+  assert.ok(resolveCall, 'the Test Mode account must be re-resolved in Live Mode');
+  assert.deepEqual(resolveCall.args.slice(0, 2), ['0123456789', '057']);
+
+  const recipientCall = client.paystackTransfer.calls.find(
+    (call) => call.operation === 'createRecipient'
+  );
+  assert.equal(recipientCall.args[0].name, 'Ada Live');
+
+  const stored = client.readDoc('payoutAccounts', 'employee-1');
+  assert.equal(stored.accountName, 'Ada Live');
+  assert.equal(stored.providerEnvironment, 'live');
+});

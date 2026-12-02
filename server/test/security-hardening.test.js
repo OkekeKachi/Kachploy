@@ -87,6 +87,38 @@ test('oversized JSON bodies are refused before the route runs', async () => {
     }
 });
 
+test('malformed JSON containing an OTP never appears in logs or the response', async () => {
+    const previousEnv = app.get('env');
+    const originalConsoleError = console.error;
+    const logs = [];
+    app.set('env', 'production');
+    console.error = (...args) => {
+        logs.push(args.map((arg) => (
+            typeof arg === 'string' ? arg : JSON.stringify(arg)
+        )).join(' '));
+    };
+
+    try {
+        const otp = '87654321';
+        const res = await client.post('/admin/releases/rel-test/finalize-transfer', {
+            body: `{"transfer_code":"trf_test","otp":"${otp}"`,
+        });
+
+        assert.equal(res.status, 400);
+        assert.match(res.contentType, /application\/json/);
+        assert.equal(res.body.message, 'Malformed request body');
+        assert.doesNotMatch(res.text, new RegExp(otp));
+
+        const logged = logs.join('\n');
+        assert.match(logged, /entity\.parse\.failed|Malformed/);
+        assert.doesNotMatch(logged, new RegExp(otp));
+        assert.doesNotMatch(logged, /trf_test/);
+    } finally {
+        console.error = originalConsoleError;
+        app.set('env', previousEnv);
+    }
+});
+
 test('the app trust-proxy setting comes from the environment configuration', () => {
     assert.deepEqual(app.get('trust proxy'), parseTrustProxy(process.env.TRUST_PROXY));
 });

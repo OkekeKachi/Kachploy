@@ -50,7 +50,7 @@ const codedFailure = (error, fallbackOperation) => {
 const createPaystackProvider = (options = {}) => {
     const client = options.client;
 
-    const submitRelease = async (input = {}) => {
+    const submitRelease = async (input = {}, hooks = {}) => {
         let operation = 'createRecipient';
 
         try {
@@ -74,6 +74,10 @@ const createPaystackProvider = (options = {}) => {
                 input.accountName,
                 { client, providerEnvironment: input.providerEnvironment }
             );
+
+            if (typeof hooks.onRecipientCreated === 'function') {
+                await hooks.onRecipientCreated(recipientCode);
+            }
 
             operation = 'initiateTransfer';
 
@@ -112,7 +116,7 @@ const createPaystackProvider = (options = {}) => {
         try {
             const result = await transferService.getTransferOutcome(
                 reference,
-                { client, providerEnvironment: input.providerEnvironment || 'test' }
+                { client, providerEnvironment: input.providerEnvironment || getPaystackMode() }
             );
             const outcome = result.outcome || 'unknown';
 

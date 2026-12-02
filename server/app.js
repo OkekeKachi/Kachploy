@@ -40,6 +40,10 @@ var adminRouter = require('./routes/admin');
 // by an HMAC SHA-512 signature over the raw body rather than a bearer token, so
 // it is mounted outside the token-protected payments router.
 var paystackWebhookRouter = require('./routes/paystackWebhook');
+// Paystack Server Approval URL. Also mounted outside the token-protected
+// payments router because Paystack has no Firebase token, but unlike the
+// webhook it decides whether one claimed transfer may proceed.
+var paystackTransferApprovalRouter = require('./routes/paystackTransferApproval');
 // STAGE 1M: liveness (`GET /health`) and readiness (`GET /ready`) probes. Public
 // by design -- see controllers/healthController.js -- and mounted at the root.
 var healthRouter = require('./routes/health');
@@ -108,6 +112,7 @@ app.use('/admin', adminRouter);
 // STAGE 1L: mounted BEFORE the payments router so POST /payments/webhook can
 // never be shadowed by a future /payments route; the webhook path is fixed.
 app.use('/payments/webhook', paystackWebhookRouter);
+app.use('/payments/paystack/transfer-approval', paystackTransferApprovalRouter);
 app.use('/payments', paymentsRouter);
 app.use('/releases', releasesRouter);
 
@@ -134,29 +139,68 @@ app.use(function(req, res, next) {
 // -- NOT `err.message` -- so a thrown database or provider error cannot describe
 // itself to the caller. A 4xx keeps `err.message` only when the error carries an
 // explicit `expose` flag (http-errors sets it for client-safe errors like the 400
-// from the JSON body parser); otherwise it is generic too. The FULL error is still
-// written to the server log in every environment, so operational visibility is
-// kept while the client response is redacted.
+// from the JSON body parser); otherwise it is generic too.
+//
+// ERROR BODIES ARE NEVER LOGGED. Body-parser attaches the raw request body to
+// parse errors as `err.body`; a malformed finalize-transfer request could put a
+// Paystack OTP there. The log projection keeps only identity/status/message and
+// redacts credential-shaped values, including bare 4-12 digit OTPs, before
+// anything reaches console.error. Parse failures always receive a generic
+// client response so no fragment of the malformed body is echoed back.
+const redactSecrets = (value) => {
+  if (typeof value !== 'string' || !value) return value;
+  return value
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [redacted]')
+    .replace(/\bsk_(?:test|live)_[A-Za-z0-9]+/gi, '[redacted]')
+    .replace(/\b(otp|one[-_ ]?time[-_ ]?(?:code|password)|password|secret|token|authorization)\b(\s*[:=]\s*)["']?[^"'\s,}]+/gi, '$1$2[redacted]')
+    .replace(/\b\d{4,12}\b/g, '[redacted]')
+    .slice(0, 500);
+};
+
+const isBodyParserError = (err) =>
+  err && (
+    err.type === 'entity.parse.failed' ||
+    err.type === 'entity.too.large' ||
+    err.type === 'encoding.unsupported' ||
+    err.type === 'charset.unsupported'
+  );
+
+const sanitizeErrorForLog = (err, req) => ({
+  name: err && err.name,
+  code: err && err.code,
+  type: err && err.type,
+  status: (err && (err.status || err.statusCode)) || 500,
+  message: redactSecrets(err && err.message),
+  method: req && req.method,
+  path: req && req.originalUrl,
+});
+
 app.use(function(err, req, res, next) {
   const isProduction = req.app.get('env') === 'production';
   const status = err.status || err.statusCode || 500;
+  const bodyParserError = isBodyParserError(err);
 
-  // Server-side log. Always the full error, never the response. This is the only
-  // place the stack is kept in production.
-  if (status >= 500) {
-    console.error(err);
+  // Server-side log: a sanitized projection, never the full error/body. Parse
+  // failures are logged even though they are 4xx because they are an attack and
+  // operational signal.
+  if (status >= 500 || bodyParserError) {
+    console.error('Request error:', sanitizeErrorForLog(err, req));
   }
 
   if (!isProduction) {
     // set locals, only providing error in development
-    res.locals.message = err.message;
+    res.locals.message = bodyParserError ? 'Malformed request body' : err.message;
     res.locals.error = req.app.get('env') === 'development' ? err : {};
     res.status(status);
     return res.render('error');
   }
 
   // Production: generic message unless the error is explicitly client-safe.
-  const message = err.expose && err.message ? err.message : 'Internal Server Error';
+  const message = bodyParserError
+    ? 'Malformed request body'
+    : err.expose && err.message
+      ? err.message
+      : 'Internal Server Error';
 
   res.status(status).json({ message });
 });

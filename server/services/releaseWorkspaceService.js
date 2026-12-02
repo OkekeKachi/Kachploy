@@ -78,7 +78,7 @@ const getReleaseWorkspace = async (employmentId, viewerUid) => {
         contractRepository.getContractById(employmentId),
         releaseEligibilityService.getReleaseEligibility(employmentId),
         releaseRepository.listReleasesByEmployment(employmentId),
-        payoutAccountService.getPayoutAccountSummary(employment.employeeId),
+        payoutAccountService.getPayoutAccountSummaryForCurrentEnvironment(employment.employeeId),
     ]);
 
     const contract = contractSnapshot.exists
@@ -151,7 +151,22 @@ const getReleaseWorkspace = async (employmentId, viewerUid) => {
         }
     }
 
-    const canSeePayoutDetails = viewerUid === employment.employeeId;
+    // Both parties to the employment may see the masked destination. The
+    // employer needs only enough to confirm the payout before approving; the
+    // employee may also see the bank metadata for their own account. Strangers
+    // are rejected earlier and the full account number is never part of either
+    // summary.
+    const payoutAccountView = viewerUid === employment.employeeId
+        ? payoutAccount
+        : {
+            configured: Boolean(payoutAccount.configured),
+            ...(payoutAccount.configured
+                ? {
+                    accountName: payoutAccount.accountName,
+                    accountNumberLast4: payoutAccount.accountNumberLast4,
+                }
+                : {}),
+        };
 
     return {
         employmentId,
@@ -165,9 +180,7 @@ const getReleaseWorkspace = async (employmentId, viewerUid) => {
         },
         targets,
         releases,
-        payoutAccount: canSeePayoutDetails
-            ? payoutAccount
-            : { configured: Boolean(payoutAccount.configured) },
+        payoutAccount: payoutAccountView,
     };
 };
 

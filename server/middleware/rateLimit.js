@@ -36,7 +36,8 @@ const skipGlobalPaths = (req) => {
     return (
         path === '/health' ||
         path === '/ready' ||
-        path === '/payments/webhook'
+        path === '/payments/webhook' ||
+        path === '/payments/paystack/transfer-approval'
     );
 };
 

@@ -67,10 +67,19 @@ const RELEASE_EVENT_TYPES = Object.freeze([
     'release_reconciliation_conflict',
     'release_admin_resolution_requested',
     'release_retry_authorized',
+    // A transfer that Paystack held for OTP approval had the one-time code
+    // submitted. The code itself is never stored; this only records that the
+    // finalization call was accepted and the release was reconciled afterwards.
+    'release_transfer_otp_submitted',
     // STAGE 2C.1. A retry authorization is proven and consumed in the same
     // transaction that claims the next attempt.
     'release_retry_authorization_validated',
     'release_retry_authorization_consumed',
+    // Paystack's Server Approval URL callback decided whether a claimed
+    // transfer could proceed. These record the decision only; the callback
+    // never pays, reconciles, or completes the transfer.
+    'release_transfer_approval_granted',
+    'release_transfer_approval_rejected',
 ]);
 
 const RELEASE_CURRENCY = CONTRACT_CURRENCY;

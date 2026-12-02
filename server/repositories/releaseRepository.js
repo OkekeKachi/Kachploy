@@ -23,6 +23,7 @@ const releaseEventRepository = require('./releaseEventRepository');
 
 const releaseDoc = (releaseId) => db.collection('releaseRequests').doc(releaseId);
 const attemptDoc = (attemptId) => db.collection('releaseAttempts').doc(attemptId);
+const payoutAccountDoc = (uid) => db.collection('payoutAccounts').doc(uid);
 
 const getReleaseById = (releaseId) => releaseDoc(releaseId).get();
 
@@ -494,6 +495,156 @@ const applyReleaseDecision = async ({ releaseId, attemptNumber, decide }) => {
     });
 };
 
+/**
+ * Persists the Paystack recipient code before the transfer initiation call.
+ *
+ * The approval callback arrives while the provider is processing the transfer,
+ * so the recipient code must already be durable before a callback can be
+ * validated against it. This update is deliberately limited to the current,
+ * still-open attempt; it cannot attach a recipient to an old or terminal
+ * attempt.
+ */
+const recordAttemptRecipient = async ({
+    releaseId,
+    attemptNumber,
+    recipientCode,
+    recordedAt,
+}) => {
+    if (typeof recipientCode !== 'string' || !recipientCode.trim()) {
+        throw new TypeError('recipientCode must be a non-empty string');
+    }
+
+    const attemptId = releaseAttemptId(releaseId, attemptNumber);
+
+    return db.runTransaction(async (tx) => {
+        const releaseSnapshot = await tx.get(releaseDoc(releaseId));
+        if (!releaseSnapshot.exists) {
+            return { recorded: false, reason: 'release-missing' };
+        }
+        const release = { id: releaseSnapshot.id, ...releaseSnapshot.data() };
+
+        const attemptSnapshot = await tx.get(attemptDoc(attemptId));
+        if (!attemptSnapshot.exists) {
+            return { recorded: false, reason: 'attempt-missing', release };
+        }
+        const attempt = { id: attemptSnapshot.id, ...attemptSnapshot.data() };
+
+        if (
+            release.currentAttemptId !== attemptId ||
+            release.currentAttemptNumber !== attemptNumber
+        ) {
+            return { recorded: false, reason: 'attempt-superseded', release, attempt };
+        }
+        if (
+            attempt.releaseId !== releaseId ||
+            attempt.attemptNumber !== attemptNumber
+        ) {
+            return { recorded: false, reason: 'attempt-mismatch', release, attempt };
+        }
+        if (attempt.status !== 'created' && attempt.status !== 'submitted') {
+            return { recorded: false, reason: 'attempt-not-open', release, attempt };
+        }
+        if (attempt.recipientCode === recipientCode.trim()) {
+            return { recorded: true, idempotent: true, release, attempt };
+        }
+        if (attempt.recipientCode) {
+            return { recorded: false, reason: 'recipient-conflict', release, attempt };
+        }
+
+        const recipientFields = {
+            recipientCode: recipientCode.trim(),
+            recipientRecordedAt: recordedAt,
+            updatedAt: recordedAt,
+        };
+        tx.update(attemptDoc(attemptId), recipientFields);
+
+        return {
+            recorded: true,
+            release,
+            attempt: { ...attempt, ...recipientFields },
+        };
+    });
+};
+
+/**
+ * Applies a transfer-approval decision in one transaction, including the
+ * payout-account read used to prove that the authorized destination has not
+ * changed since the transfer was claimed. Rejections may append an audit event
+ * without changing release or attempt state.
+ */
+const applyTransferApprovalDecision = async ({
+    releaseId,
+    attemptNumber,
+    decide,
+}) => {
+    if (typeof decide !== 'function') {
+        throw new TypeError('decide must be a function');
+    }
+    const attemptId = releaseAttemptId(releaseId, attemptNumber);
+
+    return db.runTransaction(async (tx) => {
+        const releaseSnapshot = await tx.get(releaseDoc(releaseId));
+        if (!releaseSnapshot.exists) {
+            return { handled: false, reason: 'release-missing' };
+        }
+        const release = { id: releaseSnapshot.id, ...releaseSnapshot.data() };
+
+        const attemptSnapshot = await tx.get(attemptDoc(attemptId));
+        if (!attemptSnapshot.exists) {
+            return { handled: false, reason: 'attempt-missing', release };
+        }
+        const attempt = { id: attemptSnapshot.id, ...attemptSnapshot.data() };
+
+        let payoutAccount = null;
+        if (nonEmptyText(release.employeeId)) {
+            const payoutSnapshot = await tx.get(payoutAccountDoc(release.employeeId));
+            if (payoutSnapshot.exists) {
+                payoutAccount = {
+                    id: payoutSnapshot.id,
+                    ...payoutSnapshot.data(),
+                };
+            }
+        }
+
+        const decision = decide(release, attempt, payoutAccount) || {};
+        const releaseFields = decision.releaseFields || {};
+        const attemptFields = decision.attemptFields || {};
+        const events = assertEventList(decision.events);
+
+        const uniqueEvents = Array.from(
+            new Map(events.map((event) => [event.id, event])).values()
+        );
+        const eventRefs = uniqueEvents.map((event) =>
+            db.collection('releaseEvents').doc(event.id)
+        );
+        const eventSnapshots = [];
+        for (const eventRef of eventRefs) {
+            eventSnapshots.push(await tx.get(eventRef));
+        }
+        const missingEvents = uniqueEvents.filter(
+            (event, index) => !eventSnapshots[index].exists
+        );
+
+        if (Object.keys(releaseFields).length > 0) {
+            tx.update(releaseDoc(releaseId), releaseFields);
+        }
+        if (Object.keys(attemptFields).length > 0) {
+            tx.update(attemptDoc(attemptId), attemptFields);
+        }
+        stageEvents(tx, missingEvents);
+
+        return {
+            handled: true,
+            approved: decision.approved === true,
+            idempotent: decision.idempotent === true,
+            reason: decision.reason,
+            release: { ...release, ...releaseFields },
+            attempt: { ...attempt, ...attemptFields },
+            eventIds: missingEvents.map((event) => event.id),
+        };
+    });
+};
+
 const getAttemptById = (attemptId) => attemptDoc(attemptId).get();
 
 const listAttemptsByReleaseId = (releaseId) =>
@@ -518,6 +669,8 @@ module.exports = {
     createAttemptIfAbsent,
     claimAttemptForSubmission,
     applyReleaseDecision,
+    recordAttemptRecipient,
+    applyTransferApprovalDecision,
     getAttemptById,
     listAttemptsByReleaseId,
     listReleasesByEmployment,

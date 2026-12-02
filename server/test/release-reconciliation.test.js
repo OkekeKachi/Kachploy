@@ -24,6 +24,7 @@ let releaseService;
 let orchestration;
 let reconciliation;
 let releaseRepository;
+let accountingLifecycleService;
 
 const oldIso = (ageMs = 2 * STALE_MS) =>
     new Date(Date.parse(NOW) - ageMs).toISOString();
@@ -39,6 +40,7 @@ test.before(async () => {
     orchestration = require('../services/releaseOrchestrationService');
     reconciliation = require('../services/releaseReconciliationService');
     releaseRepository = require('../repositories/releaseRepository');
+    accountingLifecycleService = require('../services/accountingLifecycleService');
 });
 
 test.after(async () => {
@@ -169,6 +171,18 @@ function strandRelease({
     };
     client.seed('releaseAttempts', ATTEMPT_ID, attempt);
     return { release, attempt, claimedAt };
+}
+
+function seedPayoutAccount() {
+    client.seed('payoutAccounts', 'employee-1', {
+        uid: 'employee-1',
+        bankAccountNumber: '0123456789',
+        bankCode: '057',
+        bankName: 'Access Bank',
+        accountName: 'Ada Employee',
+        providerEnvironment: 'test',
+        updatedAt: NOW,
+    });
 }
 
 function events() {
@@ -316,6 +330,26 @@ test('unknown attempt reconciliation applies an authoritative provider outcome',
     assert.equal(client.readDoc('releaseAttempts', ATTEMPT_ID).status, 'succeeded');
     assert.equal(eventCount('release_reconciliation_completed'), 1);
     assertNoLedgerPosting();
+});
+
+test('reconciliation forwards the release provider environment to the lookup', async () => {
+    seedFundedMilestone();
+    await requestMilestoneRelease();
+    strandRelease({ releaseStatus: 'needs_review', attemptStatus: 'unknown' });
+    let observed;
+    const provider = lookupProvider((input) => {
+        observed = input.providerEnvironment;
+        return { outcome: 'succeeded', providerReference: 'env-propagation-ref' };
+    });
+
+    const result = await reconciliation.reconcileRelease(RELEASE_ID, {
+        provider,
+        staleAfterMs: STALE_MS,
+    });
+
+    assert.equal(observed, 'test');
+    assert.equal(result.lookup.kind, 'found');
+    assert.equal(client.readDoc('releaseRequests', RELEASE_ID).status, 'succeeded');
 });
 
 test('a provider lookup exception remains unknown and leaves the attempt untouched', async () => {
@@ -693,6 +727,173 @@ test('administrative listing and inspection expose history without mutating it',
     assert.equal(client.readDoc('releaseAttempts', ATTEMPT_ID).createdAt, stranded.claimedAt);
     assertFinancialSourcesUnchanged(before);
     assertNoLedgerPosting();
+});
+
+test('reconciliation never reads or writes a release from another Paystack environment', async () => {
+    seedFundedMilestone();
+    await requestMilestoneRelease();
+    strandRelease({ releaseStatus: 'needs_review', attemptStatus: 'unknown' });
+    const release = client.readDoc('releaseRequests', RELEASE_ID);
+    client.seed('releaseRequests', RELEASE_ID, {
+        ...release,
+        providerEnvironment: 'live',
+    });
+    const before = client.readDoc('releaseRequests', RELEASE_ID);
+    const attemptBefore = client.readDoc('releaseAttempts', ATTEMPT_ID);
+    const provider = lookupProvider({ outcome: 'succeeded' });
+
+    const result = await reconciliation.reconcileRelease(RELEASE_ID, {
+        provider,
+        environment: 'test',
+    });
+
+    assert.equal(result.reconciled, false);
+    assert.equal(result.reason, 'environment-mismatch');
+    assert.equal(provider.lookupCalls.length, 0);
+    assert.deepEqual(client.readDoc('releaseRequests', RELEASE_ID), before);
+    assert.deepEqual(client.readDoc('releaseAttempts', ATTEMPT_ID), attemptBefore);
+    assert.equal(eventCount('release_provider_outcome_lookup_attempted'), 0);
+
+    const review = await reconciliation.listReleasesNeedingReview(ADMIN, {
+        environment: 'test',
+    });
+    assert.equal(review.length, 0);
+
+    const worker = await reconciliation.runReconciliationWorker({
+        environment: 'test',
+        provider,
+        batchSize: 5,
+    });
+    assert.equal(worker.results.length, 0);
+    assert.equal(provider.lookupCalls.length, 0);
+});
+
+test('accounting repair refuses to post for another Paystack environment', async () => {
+    seedFundedMilestone();
+    await requestMilestoneRelease();
+    const release = client.readDoc('releaseRequests', RELEASE_ID);
+    client.seed('releaseRequests', RELEASE_ID, {
+        ...release,
+        status: 'succeeded',
+        providerEnvironment: 'live',
+    });
+
+    const accounting =
+        await accountingLifecycleService.reconcileReleaseAccounting(RELEASE_ID, {
+            environment: 'test',
+        });
+    assert.equal(accounting.posted, false);
+    assert.equal(accounting.reason, 'ACCOUNTING_ENVIRONMENT_MISMATCH');
+    assertNoLedgerPosting();
+
+    const repair = await reconciliation.repairSucceededReleaseAccounting({
+        environment: 'test',
+        batchSize: 5,
+    });
+    assert.equal(repair.examined, 0);
+    assertNoLedgerPosting();
+});
+
+test('legacy releases without an environment tag are treated as Test Mode', async () => {
+    seedFundedMilestone();
+    await requestMilestoneRelease();
+    strandRelease({ releaseStatus: 'needs_review', attemptStatus: 'unknown' });
+    const release = client.readDoc('releaseRequests', RELEASE_ID);
+    delete release.providerEnvironment;
+    client.seed('releaseRequests', RELEASE_ID, release);
+
+    const testRows = await reconciliation.listReleasesNeedingReview(ADMIN, {
+        environment: 'test',
+    });
+    assert.equal(testRows.length, 1);
+
+    const liveRows = await reconciliation.listReleasesNeedingReview(ADMIN, {
+        environment: 'live',
+    });
+    assert.equal(liveRows.length, 0);
+});
+
+test('admin recovery resolves only an explicit failure and attempts one verified retry', async () => {
+    seedFundedMilestone();
+    seedPayoutAccount();
+    await requestMilestoneRelease();
+    strandRelease({ releaseStatus: 'needs_review', attemptStatus: 'unknown' });
+    const adminToken = client.token('admin-1', { admin: true });
+    const employee = await client.authed('employee-1');
+    const resolution = {
+        outcome: 'failed',
+        reason: 'Paystack dashboard shows the transfer declined',
+        evidence: { source: 'paystack_dashboard', reference: 'case-123' },
+    };
+
+    const forbidden = await employee.post(`/admin/releases/${RELEASE_ID}/resolve`, {
+        body: resolution,
+    });
+    assert.equal(forbidden.status, 403);
+
+    const successIsUnsupported = await client.post(
+        `/admin/releases/${RELEASE_ID}/resolve`,
+        {
+            token: adminToken,
+            body: { ...resolution, outcome: 'succeeded' },
+        }
+    );
+    assert.equal(successIsUnsupported.status, 409);
+
+    const retryTooEarly = await client.post(`/admin/releases/${RELEASE_ID}/retry`, {
+        token: adminToken,
+        body: {
+            reason: 'retry now',
+            evidence: { source: 'admin_review', reference: 'case-123' },
+            confirmPayoutAccount: {
+                accountName: 'Ada Employee',
+                accountNumberLast4: '6789',
+            },
+        },
+    });
+    assert.equal(retryTooEarly.status, 409);
+
+    const resolved = await client.post(`/admin/releases/${RELEASE_ID}/resolve`, {
+        token: adminToken,
+        body: resolution,
+    });
+    assert.equal(resolved.status, 200);
+    assert.equal(resolved.body.resolved, true);
+    assert.equal(client.readDoc('releaseRequests', RELEASE_ID).status, 'failed');
+    assert.equal(client.readDoc('releaseRequests', RELEASE_ID).resolvedBy, 'admin-1');
+
+    const provider = createSimulatedReleaseProvider({
+        outcomes: { [RELEASE_ID]: { outcome: 'succeeded' } },
+    });
+    client.app.locals.releaseProvider = provider;
+
+    const retried = await client.post(`/admin/releases/${RELEASE_ID}/retry`, {
+        token: adminToken,
+        body: {
+            reason: 'retry after dashboard confirmation',
+            evidence: { source: 'paystack_dashboard', reference: 'case-123' },
+            confirmPayoutAccount: {
+                accountName: 'Ada Employee',
+                accountNumberLast4: '6789',
+            },
+        },
+    });
+
+    assert.equal(retried.status, 200);
+    assert.equal(retried.body.submitted.submitted, true);
+    assert.equal(retried.body.submitted.outcome, 'succeeded');
+    assert.equal(provider.calls.length, 1);
+    assert.equal(provider.calls[0].attemptNumber, 2);
+    assert.equal(client.readDoc('releaseRequests', RELEASE_ID).status, 'succeeded');
+    assert.equal(client.readDoc('releaseAttempts', `${RELEASE_ID}__attempt_2`).status, 'succeeded');
+
+    const authorization = events().find(
+        (event) => event.eventType === 'release_retry_authorized'
+    );
+    assert.equal(authorization.actorId, 'admin-1');
+    assert.equal(authorization.action, 'retry');
+    assert.equal(authorization.reason, 'retry after dashboard confirmation');
+    assert.equal(authorization.evidence.reference, 'case-123');
 });
 
 test('the release event repository remains append-only for Stage 2C', () => {
